@@ -1,139 +1,87 @@
-import os
-import asyncio
-import threading
-from flask import Flask
+import os, asyncio, re, uuid, zipfile, pathlib, shutil, shlex
 from telegram import Update
-from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
-from openai import OpenAI
-
-TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
-OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "").strip()
-OPENAI_MODEL = os.environ.get("OPENAI_MODEL", "gpt-4o-mini").strip()
-
-DEFAULT_INSTRUCTION = """
-Bạn là một trợ lý AI cộng tác trực tiếp, tự nhiên và thẳng thắn bằng tiếng Việt.
-- Trả lời đúng trọng tâm trước, sau đó mới giải thích hoặc chia mục rõ ràng (dùng tiêu đề ngắn, gạch đầu dòng, bảng khi cần).
-- Giữ giọng điệu thân thiện, thực tế, có chiều sâu phân tích; không giáo điều, không sáo rỗng.
-- Khi thảo luận phim, truyện, game hoặc so kèo sức mạnh, phân tích rõ quy mô, cơ chế và giới hạn thay vì đoán mò.
-- Khi rà soát code hoặc bảo mật, chỉ ra rủi ro cụ thể và đưa cách sửa áp dụng được ngay.
-- Nếu thiếu dữ kiện hoặc gặp lỗi hệ thống/API, nói rõ nguyên nhân và bước kiểm tra tiếp theo.
-- Không bịa thông tin, không tự nhận đã thực hiện hành động ngoài khả năng của bot.
-""".strip()
-
-client = OpenAI(api_key=OPENAI_API_KEY) if OPENAI_API_KEY else None
-
-# Lưu lịch sử hội thoại theo từng user_id trong RAM
-user_histories = {}
-user_instructions = {}
-
-web_app = Flask(__name__)
-
-@web_app.route("/")
-def home():
-    return "Bot Telegram AI đang chạy!"
-
-def run_web():
-    port = int(os.environ.get("PORT", 10000))
-    web_app.run(host="0.0.0.0", port=port)
-
-def get_instruction(user_id: int) -> str:
-    return user_instructions.get(user_id, DEFAULT_INSTRUCTION)
-
-def get_history(user_id: int):
-    return user_histories.setdefault(user_id, [])
-
-def _call_openai_sync(history: list, instruction: str) -> str:
-    if not client:
-        raise RuntimeError("Thiếu OPENAI_API_KEY")
-
-    messages = [{"role": "system", "content": instruction}] + history[-20:]
-    resp = client.chat.completions.create(
-        model=OPENAI_MODEL,
-        messages=messages,
-    )
-    content = resp.choices[0].message.content if resp.choices else ""
-    return (content or "").strip()
-
-async def ask_ai(user_id: int, user_text: str) -> str:
-    history = get_history(user_id)
-    instruction = get_instruction(user_id)
-    candidate_history = history + [{"role": "user", "content": user_text}]
-
-    delays = [1.0, 2.5, 5.0]
-    last_err = None
-
-    for attempt, delay in enumerate(delays, start=1):
-        try:
-            reply = await asyncio.to_thread(_call_openai_sync, candidate_history, instruction)
-            if not reply:
-                reply = "(Không có phản hồi)"
-            user_histories[user_id] = candidate_history + [{"role": "assistant", "content": reply}]
-            return reply
-        except Exception as e:
-            last_err = e
-            msg = str(e)
-            if ("429" in msg or "500" in msg or "502" in msg or "503" in msg or "timeout" in msg.lower()) and attempt < len(delays):
-                await asyncio.sleep(delay)
-                continue
-            raise
-
-    raise RuntimeError(str(last_err))
-
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    user_histories[user_id] = []
-    await update.message.reply_text(
-        "Chào bạn! Mình đã sẵn sàng trò chuyện và nhớ ngữ cảnh.\n"
-        "- /reset: xóa trí nhớ chat\n"
-        "- /style <mô tả>: đổi tính cách/cách trả lời của bot"
-    )
-
-async def reset(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    user_histories[user_id] = []
-    await update.message.reply_text("Đã làm mới cuộc trò chuyện!")
-
-async def style(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    custom_style = " ".join(context.args).strip()
-    if not custom_style:
-        await update.message.reply_text(
-            "Dùng: /style <tính cách mong muốn>\n"
-            "Ví dụ: /style trả lời ngắn gọn, lầy nhẹ, ưu tiên gạch đầu dòng"
-        )
-        return
-
-    user_instructions[user_id] = f"{DEFAULT_INSTRUCTION}\n- Yêu cầu thêm từ người dùng: {custom_style}"
-    user_histories[user_id] = []
-    await update.message.reply_text("Đã cập nhật phong cách trả lời và tạo lại phiên chat mới.")
-
-async def reply_ai(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    user_text = (update.message.text or "").strip()
-    if not user_text:
-        return
-
-    try:
-        text = await ask_ai(user_id, user_text)
-        for i in range(0, len(text), 4000):
-            await update.message.reply_text(text[i:i + 4000])
-    except Exception as e:
-        await update.message.reply_text(f"Có lỗi xảy ra: {e}")
-
-def main():
-    if not TELEGRAM_TOKEN:
-        raise RuntimeError("Thiếu TELEGRAM_TOKEN")
-
-    threading.Thread(target=run_web, daemon=True).start()
-
-    app = Application.builder().token(TELEGRAM_TOKEN).build()
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("reset", reset))
-    app.add_handler(CommandHandler("style", style))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, reply_ai))
-
-    print(f"Bot đang chạy với model {OPENAI_MODEL}...")
-    app.run_polling(drop_pending_updates=True)
-
-if __name__ == "__main__":
-    main()
+from telegram.ext import Application, CommandHandler, MessageHandler, filters
+ROOT=pathlib.Path(os.environ.get('RUNNER_DIR','./tools')).resolve(); ROOT.mkdir(parents=True,exist_ok=True)
+ADMIN=int(os.environ['ADMIN_ID']); IMAGE='python:3.12-slim'; jobs={}
+def allowed(u): return u.effective_user and u.effective_user.id==ADMIN and u.effective_chat.type=='private'
+def tool(name):
+ if not re.fullmatch(r'[a-zA-Z0-9_-]{1,64}',name): raise ValueError('Tên không hợp lệ')
+ p=ROOT/name
+ if not p.is_dir(): raise ValueError('Không tìm thấy tool')
+ return p
+async def start(u,c):
+ if allowed(u): await u.message.reply_text('PYTHON TOOL RUNNER\nGửi file .py hoặc .zip (main.py ở gốc).\n/list — danh sách\n/run ID [tham số]\n/stop ID — dừng\n/log ID — log\n/result ID — tải kết quả\n/delete ID — xóa')
+async def upload(u,c):
+ if not allowed(u): return
+ d=u.message.document; suffix=pathlib.Path(d.file_name or '').suffix.lower()
+ if suffix not in ('.py','.zip') or (d.file_size or 0)>20_000_000: return await u.message.reply_text('Chỉ nhận PY/ZIP tối đa 20 MB')
+ name=uuid.uuid4().hex[:12]; p=ROOT/name; p.mkdir(); src=p/'src'; src.mkdir()
+ try:
+  f=await d.get_file(); temp=p/'upload'; await f.download_to_drive(temp)
+  if suffix=='.py': shutil.move(temp,src/'main.py')
+  else:
+   with zipfile.ZipFile(temp) as z:
+    infos=z.infolist()
+    if len(infos)>500 or sum(i.file_size for i in infos)>50_000_000: raise ValueError('ZIP quá lớn')
+    for i in infos:
+     dest=(src/i.filename).resolve()
+     if not dest.is_relative_to(src) or (i.external_attr>>16)&0o170000==0o120000: raise ValueError('ZIP không an toàn')
+    z.extractall(src)
+   temp.unlink()
+  if not (src/'main.py').is_file(): raise ValueError('Thiếu main.py ở gốc ZIP')
+  await u.message.reply_text(f'Đã lưu {name}. /run {name}')
+ except Exception as e:
+  shutil.rmtree(p,ignore_errors=True); await u.message.reply_text(str(e))
+async def listing(u,c):
+ if allowed(u): await u.message.reply_text('\n'.join(p.name for p in ROOT.iterdir() if p.is_dir()) or 'Kho trống')
+async def docker(*args):
+ p=await asyncio.create_subprocess_exec('docker',*args,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.STDOUT); out,_=await p.communicate(); return p.returncode,out
+async def execute(u,name,p,args):
+ container='pyrunner-'+name; out=p/'output'; out.mkdir(exist_ok=True)
+ cmd=['docker','run','--rm','--name',container,'--network','none','--memory','256m','--cpus','0.5','--pids-limit','64','--read-only','--cap-drop','ALL','--security-opt','no-new-privileges','--user',f'{os.getuid()}:{os.getgid()}','--tmpfs','/tmp:rw,size=32m','--mount',f'type=bind,src={p}/src,dst=/app,readonly','--mount',f'type=bind,src={out},dst=/output','-w','/output',IMAGE,'python','-u','/app/main.py',*args]
+ try:
+  proc=await asyncio.create_subprocess_exec(*cmd,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.STDOUT)
+  async def drain():
+   with (p/'log.txt').open('wb') as f:
+    total=0
+    while chunk:=await proc.stdout.read(8192):
+     if total<1000000: f.write(chunk[:1000000-total]); total+=len(chunk)
+   return await proc.wait()
+  try: code=await asyncio.wait_for(drain(),120); msg=f'Kết thúc: {code}'
+  except asyncio.TimeoutError: msg='Hết 120 giây'
+  finally: await docker('rm','-f',container)
+  await u.message.reply_text(f'{name}: {msg}. /log {name} hoặc /result {name}')
+ except Exception as e: await u.message.reply_text(f'Lỗi: {e}')
+ finally: jobs.pop(name,None)
+async def run(u,c):
+ if not allowed(u): return
+ try:
+  args=shlex.split(u.message.text.partition(' ')[2]); name=args.pop(0); p=tool(name)
+  if name in jobs or len(jobs)>=2: raise ValueError('Đang chạy hoặc đủ 2 tác vụ')
+  jobs[name]=asyncio.create_task(execute(u,name,p,args)); await u.message.reply_text('Đã đưa vào chạy')
+ except Exception as e: await u.message.reply_text(str(e))
+async def action(u,c):
+ if not allowed(u): return
+ try:
+  name=c.args[0]; p=tool(name); cmd=u.message.text.split()[0].split('@')[0]
+  if cmd=='/stop':
+   if name not in jobs: raise ValueError('Không chạy')
+   await docker('rm','-f','pyrunner-'+name); await u.message.reply_text('Đã yêu cầu dừng')
+  elif cmd=='/delete':
+   if name in jobs: raise ValueError('Dừng tool trước')
+   shutil.rmtree(p); await u.message.reply_text('Đã xóa')
+  elif cmd=='/log':
+   with (p/'log.txt').open('rb') as f: await u.message.reply_document(f)
+  else:
+   if name in jobs: raise ValueError('Chờ tool kết thúc')
+   files=[x for x in (p/'output').rglob('*') if x.is_file() and not x.is_symlink() and x.resolve().is_relative_to(p/'output')]
+   if not files: raise ValueError('Không có kết quả')
+   if sum(x.stat().st_size for x in files)>20_000_000: raise ValueError('Kết quả quá lớn')
+   with zipfile.ZipFile(p/'result.zip','w',zipfile.ZIP_DEFLATED) as z:
+    for x in files: z.write(x,x.relative_to(p/'output'))
+   with (p/'result.zip').open('rb') as f: await u.message.reply_document(f)
+ except Exception as e: await u.message.reply_text(str(e))
+if __name__=='__main__':
+ app=Application.builder().token(os.environ['BOT_TOKEN']).build()
+ for cmd,fn in [('start',start),('list',listing),('run',run),('stop',action),('delete',action),('log',action),('result',action)]: app.add_handler(CommandHandler(cmd,fn))
+ app.add_handler(MessageHandler(filters.Document.ALL,upload)); app.run_polling()
