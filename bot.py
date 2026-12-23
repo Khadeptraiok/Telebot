@@ -1,10 +1,10 @@
 import os, asyncio, re, uuid, zipfile, pathlib, shutil, shlex
-import threading, logging
+import threading, logging, sys, signal, resource, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from telegram import Update
 from telegram.ext import Application, CommandHandler, MessageHandler, filters
 ROOT=pathlib.Path(os.environ.get('RUNNER_DIR','./tools')).resolve(); ROOT.mkdir(parents=True,exist_ok=True)
-ADMIN=int(os.environ['ADMIN_ID']); IMAGE='python:3.12-slim'; jobs={}
+ADMIN=int(os.environ['ADMIN_ID']); jobs={}
 def allowed(u): return u.effective_user and u.effective_user.id==ADMIN and u.effective_chat.type=='private'
 def tool(name):
  if not re.fullmatch(r'[a-zA-Z0-9_-]{1,64}',name): raise ValueError('Tên không hợp lệ')
@@ -12,7 +12,7 @@ def tool(name):
  if not p.is_dir(): raise ValueError('Không tìm thấy tool')
  return p
 async def start(u,c):
- if allowed(u): await u.message.reply_text('PYTHON TOOL RUNNER\nGửi file .py hoặc .zip (main.py ở gốc).\n/list — danh sách\n/run ID [tham số]\n/stop ID — dừng\n/log ID — log\n/result ID — tải kết quả\n/delete ID — xóa')
+ if allowed(u): await u.message.reply_text('ROSE V2 — chỉ chạy tool tin cậy\nGửi file .py hoặc .zip (main.py ở gốc).\n/list — danh sách\n/run ID [tham số]\n/stop ID — dừng\n/log ID — log\n/result ID — tải kết quả\n/delete ID — xóa')
 async def upload(u,c):
  if not allowed(u): return
  d=u.message.document; suffix=pathlib.Path(d.file_name or '').suffix.lower()
@@ -36,13 +36,22 @@ async def upload(u,c):
   shutil.rmtree(p,ignore_errors=True); await u.message.reply_text(str(e))
 async def listing(u,c):
  if allowed(u): await u.message.reply_text('\n'.join(p.name for p in ROOT.iterdir() if p.is_dir()) or 'Kho trống')
-async def docker(*args):
- p=await asyncio.create_subprocess_exec('docker',*args,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.STDOUT); out,_=await p.communicate(); return p.returncode,out
+processes={}
+def limits():
+ resource.setrlimit(resource.RLIMIT_CPU,(90,90))
+ resource.setrlimit(resource.RLIMIT_AS,(384*1024**2,384*1024**2))
+ resource.setrlimit(resource.RLIMIT_FSIZE,(20*1024**2,20*1024**2))
+ resource.setrlimit(resource.RLIMIT_NOFILE,(128,128))
+def kill(proc):
+ try: os.killpg(proc.pid,signal.SIGKILL)
+ except ProcessLookupError: pass
 async def execute(u,name,p,args):
- container='pyrunner-'+name; out=p/'output'; out.mkdir(exist_ok=True)
- cmd=['docker','run','--rm','--name',container,'--network','none','--memory','256m','--cpus','0.5','--pids-limit','64','--read-only','--cap-drop','ALL','--security-opt','no-new-privileges','--user',f'{os.getuid()}:{os.getgid()}','--tmpfs','/tmp:rw,size=32m','--mount',f'type=bind,src={p}/src,dst=/app,readonly','--mount',f'type=bind,src={out},dst=/output','-w','/output',IMAGE,'python','-u','/app/main.py',*args]
+ out=p/'output'; out.mkdir(exist_ok=True)
+ proc=None
  try:
-  proc=await asyncio.create_subprocess_exec(*cmd,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.STDOUT)
+  env={'PATH':os.defpath,'HOME':str(out),'TMPDIR':str(out),'LANG':'C.UTF-8','PYTHONUNBUFFERED':'1','OUTPUT_DIR':str(out)}
+  proc=await asyncio.create_subprocess_exec(sys.executable,'-u',str(p/'src'/'main.py'),*args,cwd=out,env=env,stdin=asyncio.subprocess.DEVNULL,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.STDOUT,start_new_session=True,preexec_fn=limits)
+  processes[name]=proc
   async def drain():
    with (p/'log.txt').open('wb') as f:
     total=0
@@ -51,29 +60,31 @@ async def execute(u,name,p,args):
    return await proc.wait()
   try: code=await asyncio.wait_for(drain(),120); msg=f'Kết thúc: {code}'
   except asyncio.TimeoutError: msg='Hết 120 giây'
-  finally: await docker('rm','-f',container)
+  finally: kill(proc); await proc.wait()
   await u.message.reply_text(f'{name}: {msg}. /log {name} hoặc /result {name}')
  except Exception as e: await u.message.reply_text(f'Lỗi: {e}')
- finally: jobs.pop(name,None)
+ finally:
+  if proc: kill(proc)
+  processes.pop(name,None); jobs.pop(name,None)
 async def run(u,c):
  if not allowed(u): return
  try:
-  code,_=await asyncio.wait_for(docker("info","--format","{{.ServerVersion}}"),10)
-  if code: raise RuntimeError("Docker unavailable")
- except Exception:
-  return await u.message.reply_text("Máy chủ chưa có Docker daemon. Không chạy tool trực tiếp để tránh lộ token. Cần VPS hoặc worker Docker riêng.")
- try:
-  args=shlex.split(u.message.text.partition(' ')[2]); name=args.pop(0); p=tool(name)
-  if name in jobs or len(jobs)>=2: raise ValueError('Đang chạy hoặc đủ 2 tác vụ')
+  args=shlex.split(u.message.text.partition(' ')[2]);
+  if not args: raise ValueError('Cú pháp: /run ID [tham số]. Xem /list')
+  name=args.pop(0); p=tool(name)
+  if jobs: raise ValueError('Chỉ chạy một tool mỗi lần')
+  if os.environ.get('ALLOW_TRUSTED_TOOLS')!='1': raise ValueError('Admin cần bật ALLOW_TRUSTED_TOOLS=1 trên Render sau khi đọc cảnh báo bảo mật.')
   jobs[name]=asyncio.create_task(execute(u,name,p,args)); await u.message.reply_text('Đã đưa vào chạy')
  except Exception as e: await u.message.reply_text(str(e))
 async def action(u,c):
  if not allowed(u): return
  try:
+  if not c.args: raise ValueError("Thiếu ID. Xem /list")
   name=c.args[0]; p=tool(name); cmd=u.message.text.split()[0].split('@')[0]
   if cmd=='/stop':
    if name not in jobs: raise ValueError('Không chạy')
-   await docker('rm','-f','pyrunner-'+name); await u.message.reply_text('Đã yêu cầu dừng')
+   if name not in processes: raise ValueError('Đang khởi động, thử lại')
+   kill(processes[name]); await u.message.reply_text('Đã yêu cầu dừng')
   elif cmd=='/delete':
    if name in jobs: raise ValueError('Dừng tool trước')
    shutil.rmtree(p); await u.message.reply_text('Đã xóa')
