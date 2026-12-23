@@ -1,4 +1,6 @@
 import os, asyncio, re, uuid, zipfile, pathlib, shutil, shlex
+import threading, logging
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from telegram import Update
 from telegram.ext import Application, CommandHandler, MessageHandler, filters
 ROOT=pathlib.Path(os.environ.get('RUNNER_DIR','./tools')).resolve(); ROOT.mkdir(parents=True,exist_ok=True)
@@ -56,6 +58,11 @@ async def execute(u,name,p,args):
 async def run(u,c):
  if not allowed(u): return
  try:
+  code,_=await asyncio.wait_for(docker("info","--format","{{.ServerVersion}}"),10)
+  if code: raise RuntimeError("Docker unavailable")
+ except Exception:
+  return await u.message.reply_text("Máy chủ chưa có Docker daemon. Không chạy tool trực tiếp để tránh lộ token. Cần VPS hoặc worker Docker riêng.")
+ try:
   args=shlex.split(u.message.text.partition(' ')[2]); name=args.pop(0); p=tool(name)
   if name in jobs or len(jobs)>=2: raise ValueError('Đang chạy hoặc đủ 2 tác vụ')
   jobs[name]=asyncio.create_task(execute(u,name,p,args)); await u.message.reply_text('Đã đưa vào chạy')
@@ -81,7 +88,22 @@ async def action(u,c):
     for x in files: z.write(x,x.relative_to(p/'output'))
    with (p/'result.zip').open('rb') as f: await u.message.reply_document(f)
  except Exception as e: await u.message.reply_text(str(e))
+class Health(BaseHTTPRequestHandler):
+ def do_GET(self):
+  if self.path not in ('/', '/health'):
+   self.send_error(404); return
+  self.send_response(200); self.end_headers(); self.wfile.write(b'Process alive; Telegram connectivity not verified')
+ def log_message(self,*args): pass
+
+async def on_error(update, context):
+ logging.warning('Telegram error: %s', type(context.error).__name__)
+
 if __name__=='__main__':
- app=Application.builder().token(os.environ['BOT_TOKEN']).build()
+ logging.basicConfig(level=logging.INFO)
+ logging.getLogger('httpx').setLevel(logging.WARNING)
+ server=ThreadingHTTPServer(('0.0.0.0',int(os.environ.get('PORT','10000'))),Health)
+ threading.Thread(target=server.serve_forever,daemon=True).start()
+ app=Application.builder().token(os.environ['BOT_TOKEN']).connect_timeout(30).read_timeout(45).write_timeout(45).get_updates_connect_timeout(30).get_updates_read_timeout(45).build()
+ app.add_error_handler(on_error)
  for cmd,fn in [('start',start),('list',listing),('run',run),('stop',action),('delete',action),('log',action),('result',action)]: app.add_handler(CommandHandler(cmd,fn))
- app.add_handler(MessageHandler(filters.Document.ALL,upload)); app.run_polling()
+ app.add_handler(MessageHandler(filters.Document.ALL,upload)); app.run_polling(bootstrap_retries=-1, timeout=20)
